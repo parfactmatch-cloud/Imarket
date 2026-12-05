@@ -58,7 +58,18 @@ from terminal_push import build_engine_payload, push_engine_snapshot
 logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
-TERMINAL_FETCH_TIMEOUT_SECONDS = 10
+# The Jev Terminal runs on Render's free tier and routinely takes
+# longer than 10s to answer a cold request — on 26 Nov 2026 that
+# single 10s read killed the whole close job in 33s, and the same
+# 10s limit keeps killing the engine's morning push. So the close
+# job now gives the terminal 30s per attempt and retries twice
+# (worst case ~2 minutes, inside the job's 45-minute limit) before
+# it gives up. A failed read is still a failure, never a quiet day:
+# after the last attempt it raises and the caller sends the
+# "Close Job Failed" alert.
+TERMINAL_FETCH_TIMEOUT_SECONDS = 30
+TERMINAL_FETCH_ATTEMPTS = 3
+TERMINAL_FETCH_RETRY_DELAY_SECONDS = 15
 # The playbook waits for the real close only when the close is near.
 # If the engine job died hours earlier with a position open, holding a
 # runner until 15:31 for a playbook is not worth it: the square-off
@@ -84,23 +95,40 @@ def _fmt_level(value) -> str:
 
 
 def fetch_terminal_engine(url: str,
-                          timeout: int = TERMINAL_FETCH_TIMEOUT_SECONDS):
+                          timeout: int = TERMINAL_FETCH_TIMEOUT_SECONDS,
+                          attempts: int = TERMINAL_FETCH_ATTEMPTS,
+                          sleep=time.sleep):
     """GET <url>/api/terminal and return its ``engine`` record.
 
+    Retries ``attempts`` times with ``TERMINAL_FETCH_RETRY_DELAY_SECONDS``
+    between attempts, because the terminal is slow to answer a cold
+    request and one slow read must not kill the close job.
+
     Returns None when the terminal has no engine record yet. Raises
-    RuntimeError on a transport, HTTP or JSON failure — the caller
-    treats that as a failed run, not as "nothing to close", so a dead
-    terminal never looks like a quiet day.
+    RuntimeError on a transport, HTTP or JSON failure after the last
+    attempt — the caller treats that as a failed run, not as "nothing
+    to close", so a dead terminal never looks like a quiet day.
     """
     if not url:
         raise RuntimeError("no terminal URL configured (JEV_TERMINAL_URL)")
-    try:
-        request = urllib.request.Request(url.rstrip("/") + "/api/terminal",
-                                         method="GET")
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
-        raise RuntimeError(f"terminal fetch failed: {exc}") from exc
+    last_exc = None
+    for attempt in range(1, attempts + 1):
+        try:
+            request = urllib.request.Request(url.rstrip("/") + "/api/terminal",
+                                             method="GET")
+            with urllib.request.urlopen(request, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            break
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= attempts:
+                raise RuntimeError(
+                    f"terminal fetch failed after {attempts} attempts: {exc}"
+                ) from exc
+            logger.warning(
+                "terminal fetch attempt %d/%d failed (%s); retrying in %ds",
+                attempt, attempts, exc, TERMINAL_FETCH_RETRY_DELAY_SECONDS)
+            sleep(TERMINAL_FETCH_RETRY_DELAY_SECONDS)
     if not isinstance(data, dict):
         raise RuntimeError("terminal returned a non-JSON-object response")
     engine = data.get("engine")
