@@ -46,7 +46,11 @@ from typing import Optional
 logger = logging.getLogger(__name__)
 
 IST = timezone(timedelta(hours=5, minutes=30))
-ENGINE_PUSH_TIMEOUT_SECONDS = 10
+# Same 10s limit kept killing the engine's morning push to the
+# terminal (Render free tier is slow to answer a cold request), so
+# the push gets 30s too. push_engine_snapshot never raises, so a
+# slow terminal only delays one 5-minute cycle, never the engine.
+ENGINE_PUSH_TIMEOUT_SECONDS = 30
 MAX_PUSH_BARS = 100
 
 

@@ -5,12 +5,17 @@ no network is used. The fake clock makes the wait-until-close test
 instant: sleep advances the clock instead of the wall time.
 """
 
+import json
 import unittest
+import urllib.error
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
-from close_jev_session import (CloseJob, build_playbook_rows,
+from close_jev_session import (TERMINAL_FETCH_ATTEMPTS,
+                               TERMINAL_FETCH_RETRY_DELAY_SECONDS,
+                               TERMINAL_FETCH_TIMEOUT_SECONDS, CloseJob,
+                               build_playbook_rows, fetch_terminal_engine,
                                open_positions_from_engine)
 from config import JevConfig
 
@@ -286,6 +291,58 @@ class TestCloseJobFullRun(unittest.TestCase):
         self.assertEqual(tg.titles(), ["End-of-Day Square-Off",
                                        "Session Closed"])
         self.assertEqual(clock.slept_seconds, 0.0)
+
+
+class TestFetchTerminalEngine(unittest.TestCase):
+    """The 26 Nov close job died on one 10s terminal read; the fetch
+    must now retry a slow terminal before giving up."""
+
+    def _fake_response(self, payload):
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return json.dumps(payload).encode("utf-8")
+
+        return FakeResponse()
+
+    def test_retries_then_succeeds(self):
+        sleeps = []
+        calls = {"n": 0}
+
+        def fake_urlopen(request, timeout=None):
+            calls["n"] += 1
+            self.assertEqual(timeout, TERMINAL_FETCH_TIMEOUT_SECONDS)
+            if calls["n"] < 3:
+                raise urllib.error.URLError("timed out")
+            return self._fake_response({"engine": {"spot": 25884.5}})
+
+        with mock.patch("close_jev_session.urllib.request.urlopen",
+                        side_effect=fake_urlopen):
+            engine = fetch_terminal_engine(
+                "https://example.invalid", sleep=sleeps.append)
+        self.assertEqual(engine, {"spot": 25884.5})
+        self.assertEqual(calls["n"], TERMINAL_FETCH_ATTEMPTS)
+        self.assertEqual(sleeps, [TERMINAL_FETCH_RETRY_DELAY_SECONDS] * 2)
+
+    def test_gives_up_after_all_attempts(self):
+        sleeps = []
+        with mock.patch("close_jev_session.urllib.request.urlopen",
+                        side_effect=urllib.error.URLError("timed out")):
+            with self.assertRaisesRegex(RuntimeError, "after 3 attempts"):
+                fetch_terminal_engine("https://example.invalid",
+                                      sleep=sleeps.append)
+        self.assertEqual(sleeps, [TERMINAL_FETCH_RETRY_DELAY_SECONDS] * 2)
+
+    def test_no_engine_record_is_not_a_failure(self):
+        with mock.patch("close_jev_session.urllib.request.urlopen",
+                        return_value=self._fake_response({})):
+            self.assertIsNone(fetch_terminal_engine(
+                "https://example.invalid", sleep=lambda s: None))
 
 
 if __name__ == "__main__":
