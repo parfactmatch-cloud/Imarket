@@ -59,6 +59,9 @@ from market_data import (INDIA_VIX_SYMBOL, check_market_open,
                          validate_weekly_symbol)
 from position_monitor import PositionMonitor
 from fii_dii import fetch_prev_day_fii_dii, format_fii_dii_line
+from bull_score import compute_bull_score, format_bull_score_line
+from rolling_cvd import (format_cvd_line, format_rolling_cvd_value,
+                         summarise_cvd)
 from telegram_remote_controller import TelegramController
 from terminal_push import build_engine_payload, push_engine_snapshot
 
@@ -525,6 +528,35 @@ def start_system():
         else:
             logger.info("FII/DII unavailable; card will show unknown")
 
+        # Bull Score (morning, display-only, fail-open): one GEX
+        # snapshot at startup — the same live chain the loop polls
+        # every 60 s, so one extra call on the 5,000/day budget —
+        # scored from the levels, FII/DII and that snapshot. Spot
+        # here is the prev close, so the spot-range component reads
+        # where the prev close sat in yesterday's range. The score
+        # is frozen for the day, like the FII/DII morning bias; it
+        # never influences a signal. No GEX -> components drop out
+        # and the score reads unknown (never a mid value).
+        bull_score = None
+        try:
+            _morning_gex = compute_gex_snapshot(fyers, pdc, expiry,
+                                                archive=True)
+        except Exception as exc:  # never block startup on a label
+            logger.warning("Morning GEX fetch failed: %s", exc)
+            _morning_gex = None
+        try:
+            bull_score = compute_bull_score(
+                spot=pdc, pdh=pdh, pdl=pdl,
+                gex_snapshot=_morning_gex, fii_dii=fii_dii)
+        except Exception as exc:  # never block startup on a label
+            logger.warning("Bull Score failed: %s", exc)
+            bull_score = None
+        if bull_score is not None:
+            logger.info("Bull Score (morning): %s/100 %s",
+                        bull_score["score"], bull_score["label"])
+        else:
+            logger.info("Bull Score unavailable; card will show unknown")
+
         tg.send_card(
             "System Online (Live Feed)",
             [
@@ -532,6 +564,11 @@ def start_system():
                 ("PDH / PDL", f"{pdh:,.2f} / {pdl:,.2f}"),
                 ("Week POC", _fmt_level(levels["week_poc"])),
                 ("FII/DII (prev day)", format_fii_dii_line(fii_dii)),
+                ("Bull Score (morning)", format_bull_score_line(bull_score)),
+                # No bars have completed at startup: session CVD is 0
+                # (a real measured zero) and the 60m rolling value is
+                # unknown, never 0.
+                ("CVD — session / 60m", format_cvd_line(0, [])),
                 ("Mode", mode_label),
                 ("Expiry", expiry.strftime("%a %d %b %Y")),
             ],
@@ -629,12 +666,19 @@ def start_system():
                 return
             try:
                 gex = get_gex_snapshot(spot)
+                # Rolling CVD is recomputed fresh on every push from
+                # the footprint engine's completed bars; the Bull
+                # Score is the frozen morning value. Both display-only.
+                cvd_summary = summarise_cvd(
+                    session_cvd=fp_engine.running_cvd,
+                    bars=fp_engine.historical_bars)
                 payload = build_engine_payload(
                     spot=spot, pdh=pdh, pdl=pdl, pdc=pdc,
                     week_poc=levels.get("week_poc"),
                     gex_snapshot=gex, expiry=expiry,
                     bars=bars_5m_history, trading_date=get_ist_now().date(),
-                    fii_dii=fii_dii,
+                    fii_dii=fii_dii, bull_score=bull_score,
+                    cvd=cvd_summary,
                     # The close job reads open positions from this
                     # snapshot: the engine's SQLite store does not
                     # survive to the next Actions job.
@@ -875,6 +919,11 @@ def start_system():
                     [
                         ("NIFTY Spot", f"{latest_ltp:,.2f} ({change:+,.2f} vs prev close)"),
                         ("Running CVD", f"{fp_engine.running_cvd:,}"),
+                        # Display-only rolling flow; the signal gate
+                        # still reads the session CVD above, unchanged.
+                        ("Rolling CVD (60m)", format_rolling_cvd_value(
+                            summarise_cvd(session_cvd=fp_engine.running_cvd,
+                                          bars=fp_engine.historical_bars))),
                         ("Status", "Active & Scanning"),
                     ],
                     footer_extra=mode_label,
@@ -982,6 +1031,16 @@ def start_system():
                     # Display-only morning bias, kept on the record card.
                     playbook_rows.append(
                         ("FII/DII (prev day)", format_fii_dii_line(fii_dii)))
+                # Same frozen morning Bull Score as the System Online
+                # card, plus the day's session vs 60m rolling CVD.
+                # Both display-only; neither touched any signal.
+                playbook_rows.append(
+                    ("Bull Score (morning)",
+                     format_bull_score_line(bull_score)))
+                playbook_rows.append(
+                    ("CVD — session / 60m",
+                     format_cvd_line(fp_engine.running_cvd,
+                                     fp_engine.historical_bars)))
                 tg.send_card(
                     "Post-Market Playbook",
                     playbook_rows,
@@ -1013,6 +1072,10 @@ def start_system():
                         [
                             ("Final NIFTY Spot", f"{latest_ltp:,.2f}"),
                             ("Session CVD", f"{fp_engine.running_cvd:,}"),
+                            ("Rolling CVD (60m)", format_rolling_cvd_value(
+                                summarise_cvd(
+                                    session_cvd=fp_engine.running_cvd,
+                                    bars=fp_engine.historical_bars))),
                             ("Market close", "3:30 PM IST"),
                         ],
                         footer_extra=mode_label,
