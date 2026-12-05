@@ -324,7 +324,7 @@ class Handler(SimpleHTTPRequestHandler):
                       "spot": spot}
             for key in ("asOf", "tradingDate", "pdh", "pdl", "pdc", "weekPoc",
                         "callWall", "putWall", "maxPain", "pcr", "gammaFlip",
-                        "regime", "expiryDate"):
+                        "regime", "expiryDate", "fiiDii"):
                 if body.get(key) is not None:
                     record[key] = body.get(key)
             if isinstance(body.get("bars"), list):

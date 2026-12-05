@@ -58,6 +58,7 @@ from market_data import (INDIA_VIX_SYMBOL, check_market_open,
                          get_option_quote, spread_blocks_trade,
                          validate_weekly_symbol)
 from position_monitor import PositionMonitor
+from fii_dii import fetch_prev_day_fii_dii, format_fii_dii_line
 from telegram_remote_controller import TelegramController
 from terminal_push import build_engine_payload, push_engine_snapshot
 
@@ -510,12 +511,27 @@ def start_system():
         expiry = next_weekly_expiry(now=get_ist_now(), override=config.expiry_override)
         logger.info("Weekly expiry in use: %s", expiry.isoformat())
 
+        # FII/DII morning bias (display-only, fail-open): one fetch at
+        # startup, never inside the trading loop. NSE first, NSDL FPI
+        # as fallback; if both fail the card shows unknown.
+        fii_dii = None
+        try:
+            fii_dii = fetch_prev_day_fii_dii()
+        except Exception as exc:  # never block startup on a bias label
+            logger.warning("FII/DII fetch failed: %s", exc)
+        if fii_dii is not None:
+            logger.info("FII/DII (prev day): FII %s Cr / DII %s Cr",
+                        fii_dii["fii_net_cr"], fii_dii["dii_net_cr"])
+        else:
+            logger.info("FII/DII unavailable; card will show unknown")
+
         tg.send_card(
             "System Online (Live Feed)",
             [
                 ("Prev close", f"{pdc:,.2f}"),
                 ("PDH / PDL", f"{pdh:,.2f} / {pdl:,.2f}"),
                 ("Week POC", _fmt_level(levels["week_poc"])),
+                ("FII/DII (prev day)", format_fii_dii_line(fii_dii)),
                 ("Mode", mode_label),
                 ("Expiry", expiry.strftime("%a %d %b %Y")),
             ],
@@ -618,6 +634,7 @@ def start_system():
                     week_poc=levels.get("week_poc"),
                     gex_snapshot=gex, expiry=expiry,
                     bars=bars_5m_history, trading_date=get_ist_now().date(),
+                    fii_dii=fii_dii,
                     # The close job reads open positions from this
                     # snapshot: the engine's SQLite store does not
                     # survive to the next Actions job.
@@ -948,21 +965,26 @@ def start_system():
                         vwap_parts.append(part)
                 vwap_row = (" / ".join(vwap_parts) if vwap_parts
                             else "n/a — no option history")
+                playbook_rows = [
+                    ("NIFTY Close", f"{latest_ltp:,.2f} ({change:+,.2f} vs prev close)"),
+                    ("Day range", f"{today_low:,.2f} - {today_high:,.2f}"),
+                    ("Call wall / Put wall", walls),
+                    ("Max pain / PCR", pain),
+                    ("Gamma flip / Regime", flip),
+                    ("India VIX", vix),
+                    ("Next week walls", wide_walls),
+                    ("ATM premium VWAP", vwap_row),
+                    ("Tomorrow PDH / PDL", f"{today_high:,.2f} / {today_low:,.2f}"),
+                    ("Tomorrow PDC / Bias", f"{latest_ltp:,.2f} / {bias}"),
+                    ("Next expiry", expiry.strftime("%a %d %b %Y")),
+                ]
+                if fii_dii is not None:
+                    # Display-only morning bias, kept on the record card.
+                    playbook_rows.append(
+                        ("FII/DII (prev day)", format_fii_dii_line(fii_dii)))
                 tg.send_card(
                     "Post-Market Playbook",
-                    [
-                        ("NIFTY Close", f"{latest_ltp:,.2f} ({change:+,.2f} vs prev close)"),
-                        ("Day range", f"{today_low:,.2f} - {today_high:,.2f}"),
-                        ("Call wall / Put wall", walls),
-                        ("Max pain / PCR", pain),
-                        ("Gamma flip / Regime", flip),
-                        ("India VIX", vix),
-                        ("Next week walls", wide_walls),
-                        ("ATM premium VWAP", vwap_row),
-                        ("Tomorrow PDH / PDL", f"{today_high:,.2f} / {today_low:,.2f}"),
-                        ("Tomorrow PDC / Bias", f"{latest_ltp:,.2f} / {bias}"),
-                        ("Next expiry", expiry.strftime("%a %d %b %Y")),
-                    ],
+                    playbook_rows,
                     footer_extra=mode_label,
                 )
             except Exception as exc:
