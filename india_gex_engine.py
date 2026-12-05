@@ -64,6 +64,15 @@ class GEXSnapshot:
     max_pain: float = 0.0     # Strike minimising total option payout at expiry
     pcr: float = 0.0          # Total put OI / total call OI
     pcr_oi_change: float = 0.0  # Total put OI change / total call OI change
+    total_call_oich: float = 0.0  # Sum of signed call OI change
+    total_put_oich: float = 0.0   # Sum of signed put OI change
+    oi_bullish_pct: Optional[float] = None  # Bullish share (0-100) of
+    # signed OI change: calls added + puts closed, over all signed OI
+    # change. None when the chain carries no OI change at all. This is
+    # the OI-change-direction version of the price-vs-OI quadrants:
+    # the chain rows carry no per-leg price change, so the classic
+    # quadrants cannot be computed leg by leg. Display-only (Bull
+    # Score input); never read by any signal gate.
     atm_call_spread: float = 0.0  # ask-bid of the CE leg nearest spot (0 = unknown)
     atm_put_spread: float = 0.0   # ask-bid of the PE leg nearest spot (0 = unknown)
     india_vix: Optional[float] = None  # From the chain response, if carried
@@ -259,6 +268,15 @@ class IndiaGEXEngine:
         total_put_oich = float(sum(put_oichs))
         pcr_oi_change = ((total_put_oich / total_call_oich)
                          if total_call_oich != 0 else 0.0)
+        # OI sentiment (display-only): bullish positioning is calls
+        # being added plus puts being closed; bearish is the mirror.
+        # Signed sums only — a leg with no OI change contributes
+        # nothing, and no OI change at all reads as unknown, not 50.
+        _bullish_oi = max(total_call_oich, 0.0) + max(-total_put_oich, 0.0)
+        _bearish_oi = max(-total_call_oich, 0.0) + max(total_put_oich, 0.0)
+        _oi_total = _bullish_oi + _bearish_oi
+        oi_bullish_pct = (100.0 * _bullish_oi / _oi_total
+                          if _oi_total > 0 else None)
 
         # ATM spreads (ask-bid on the strike nearest spot). 0.0 means
         # the chain carried no bid/ask -- unknown, not a zero spread.
@@ -292,6 +310,9 @@ class IndiaGEXEngine:
             max_pain=round(max_pain, 2),
             pcr=round(pcr, 2),
             pcr_oi_change=round(pcr_oi_change, 2),
+            total_call_oich=total_call_oich,
+            total_put_oich=total_put_oich,
+            oi_bullish_pct=oi_bullish_pct,
             atm_call_spread=atm_call_spread,
             atm_put_spread=atm_put_spread,
             india_vix=india_vix,
