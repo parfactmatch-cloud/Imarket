@@ -81,12 +81,14 @@ def bars_to_chart_bars(bars, trading_date) -> list:
 
 def build_engine_payload(*, spot, pdh, pdl, pdc, week_poc,
                          gex_snapshot, expiry, bars,
-                         trading_date, positions=None) -> dict:
+                         trading_date, positions=None, fii_dii=None) -> dict:
     """Assemble the /api/engine payload. ``None`` values are omitted.
 
     ``positions`` is a list of serialised PositionState dicts (or
     None to leave the field out). An empty list is sent as-is: it is
     how the close job tells "already closed" from "field missing".
+    ``fii_dii`` is the previous-day FII/DII dict from fii_dii.py (or
+    None to leave the field out); it is display-only data.
     """
     payload = {
         "spot": round(float(spot), 2),
@@ -100,6 +102,19 @@ def build_engine_payload(*, spot, pdh, pdl, pdc, week_poc,
     }
     if positions is not None:
         payload["positions"] = [dict(p) for p in positions]
+    if fii_dii is not None:
+        fii_dii_record = {
+            "fiiNetCr": round(float(fii_dii["fii_net_cr"]), 2),
+        }
+        if fii_dii.get("dii_net_cr") is not None:
+            # Absent on the NSDL leg (FPI only): DII is unknown, never 0.
+            fii_dii_record["diiNetCr"] = round(
+                float(fii_dii["dii_net_cr"]), 2)
+        if fii_dii.get("date"):
+            fii_dii_record["date"] = str(fii_dii["date"])
+        if fii_dii.get("source"):
+            fii_dii_record["source"] = str(fii_dii["source"])
+        payload["fiiDii"] = fii_dii_record
     if gex_snapshot is not None:
         payload["callWall"] = float(gex_snapshot.call_wall)
         payload["putWall"] = float(gex_snapshot.put_wall)

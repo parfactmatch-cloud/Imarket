@@ -60,7 +60,7 @@ value at the moment it was sent, so no two cards carry the same stale feed.
 
 | Alert | Meaning | Action |
 | --- | --- | --- |
-| **System Online (Live Feed)** | Token secured, levels fetched, live scanning. Shows prev close, PDH/PDL, Week POC and expiry. | None. This is the good one. |
+| **System Online (Live Feed)** | Token secured, levels fetched, live scanning. Shows prev close, PDH/PDL, Week POC, the previous day's FII/DII cash flow ("unknown" when both NSE and the NSDL fallback fail) and expiry. | None. This is the good one. |
 | **System Online (No Live Token)** | Auth failed. Engine is idle: **no signals, no trades.** | Read the **Auth Error** alert that came with it and use the table below. Do not assume it traded. |
 | **Auth Error — Token generation failed: …** | Login failed at a named step. | See "Auth failures" below. The step name tells you exactly where. |
 | **Levels Unavailable — Trading Paused** | Real levels could not be fetched. Engine paused itself rather than trade on stale defaults. | None today. Check the next run; do not force a trade. |
@@ -73,7 +73,7 @@ value at the moment it was sent, so no two cards carry the same stale feed.
 | **Position Update** | An exit fired: stop-loss, target 1, target 2, or breakeven move. | None, unless the action reads FAILED — then check the run log. |
 | **End-of-Day Square-Off** | 15:20 IST close-out. | None. |
 | **Session Closed** | Market closed 3:30 PM IST. Final spot + session CVD, in the card. | None. Day is done. |
-| **Post-Market Playbook** | 15:30 IST, right after Session Closed. Today's close, day range, call/put walls, max pain/PCR, gamma flip/regime, India VIX, next-week walls and ATM premium VWAP, and tomorrow's PDH/PDL/PDC, bias and next expiry. "n/a — GEX unavailable" means the chain gave no gamma that day. | Read it for tomorrow's levels. If walls read n/a, check the run log's "Option chain shape" line. |
+| **Post-Market Playbook** | 15:30 IST, right after Session Closed. Today's close, day range, call/put walls, max pain/PCR, gamma flip/regime, India VIX, next-week walls and ATM premium VWAP, and tomorrow's PDH/PDL/PDC, bias and next expiry. The previous day's FII/DII line appears when it was available at startup. "n/a — GEX unavailable" means the chain gave no gamma that day. | Read it for tomorrow's levels. If walls read n/a, check the run log's "Option chain shape" line. |
 | **System Shutdown** | Engine manually terminated. | Only appears if someone stopped it. |
 
 ## Auth failures — step by step
