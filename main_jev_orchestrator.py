@@ -63,7 +63,8 @@ from bull_score import compute_bull_score, format_bull_score_line
 from rolling_cvd import (format_cvd_line, format_rolling_cvd_value,
                          summarise_cvd)
 from telegram_remote_controller import TelegramController
-from terminal_push import build_engine_payload, push_engine_snapshot
+from terminal_push import (build_engine_payload, push_engine_snapshot,
+                           run_periodic_snapshot_push)
 
 try:
     from mtf_profile_context_builder import MTFProfileContextBuilder, ProfileLevels
@@ -79,6 +80,66 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 def get_ist_now() -> datetime:
     return datetime.now(IST)
+
+
+class LiveSessionTracker:
+    """Whether this process ever observed the live session.
+
+    Run #86 (7 Dec 2026) started at 19:46 IST, after the close, and
+    ran its end-of-day sequence 8 seconds in on startup values: spot
+    still the previous close, session CVD still 0. The market-close
+    watcher is purely wall-clock driven, so it cannot tell a live
+    session from a process that never saw one — this tracker can.
+    """
+
+    def __init__(self):
+        self.live_tick_count = 0
+        self.live_bars_completed = 0
+
+    def note_spot_tick(self):
+        self.live_tick_count += 1
+
+    def note_bar_completed(self):
+        self.live_bars_completed += 1
+
+    @property
+    def saw_live_data(self) -> bool:
+        """True once at least one live spot tick or bar was observed."""
+        return self.live_tick_count > 0 or self.live_bars_completed > 0
+
+
+def is_after_market_close(now_ist: datetime, market_close_time: str) -> bool:
+    """True when ``now_ist`` is at or past the configured close (HH:MM).
+
+    A run that starts after the close — e.g. a schedule that fired
+    hours late — has no session to run: it must exit before sending a
+    System Online card or any end-of-day card. Unparseable config
+    never blocks a run; it returns False.
+    """
+    try:
+        hour, minute = (int(part) for part in market_close_time.split(":"))
+    except (AttributeError, ValueError):
+        return False
+    return (now_ist.hour, now_ist.minute) >= (hour, minute)
+
+
+def choose_eod_close(*, latest_ltp, pdc, live_tick_seen, history_bars):
+    """Pick the close price for the end-of-day cards — or None to skip.
+
+    Returns (close, source) where source is "history" (the last
+    completed 5-minute bar from Fyers history), "live" (the last
+    observed live tick), or None when there is no live data at all.
+    The previous close is never a candidate: rendering PDC as the
+    day's close is exactly how run #86 reported 25,698.90 (+0.00) on
+    7 Dec 2026. A live tick at exactly PDC is a real observed price,
+    so it may still be returned as "live" — the guard is the lack of
+    any tick, not the value.
+    """
+    if not live_tick_seen:
+        return None, None
+    if history_bars:
+        return float(history_bars[-1].close), "history"
+    return float(latest_ltp), "live"
 
 
 def sanitize_tg_text(text: str) -> str:
@@ -486,6 +547,24 @@ def start_system():
         else:
             logger.info("Market status: %s", detail)
 
+        # Post-close startup guard: a run that starts after the close
+        # has no session to run. The market-status gate above cannot
+        # catch this — at 19:46 on 7 Dec 2026 it returned "unknown"
+        # (no NSE NORMAL session row exists after the close) and run
+        # #86 proceeded, then ran its end-of-day sequence 8 seconds
+        # later on startup values. Exit before the System Online card
+        # and before the close watcher can send any end-of-day card.
+        if is_after_market_close(get_ist_now(), config.market_close_time):
+            logger.error("Started after market close (%s IST); exiting "
+                         "without a session", config.market_close_time)
+            tg.send_alert(
+                "Late Start -- No Session",
+                f"Engine started after the {config.market_close_time} IST "
+                "market close (late schedule); no session was run and no "
+                "end-of-day cards were sent.")
+            state_store.close()
+            return
+
         levels, levels_ok = fetch_historical_levels(fyers)
         if not levels_ok:
             # Never trade on stale hardcoded defaults. Pause and alert.
@@ -606,6 +685,10 @@ def start_system():
         last_heartbeat_time = time.time()
         last_monitor_time = time.time()
         latest_ltp = pdc
+        # Live-session tracker: the end-of-day sequence is gated on
+        # this (see market_close_watcher). Without it, a process that
+        # never saw a tick reports the previous close as the close.
+        session_tracker = LiveSessionTracker()
         early_triggered_this_bar = False
         ws_holder = {"ws": None}
         gex_cache = {"value": None, "at": 0.0}  # caches the GEXSnapshot
@@ -688,7 +771,12 @@ def start_system():
                 ok, err = push_engine_snapshot(
                     config.terminal_url, config.terminal_token, payload)
                 if ok:
-                    logger.debug("Pushed engine snapshot to terminal (spot %s)", spot)
+                    # INFO, not DEBUG: on 7 Dec 2026 the run log could
+                    # not show whether run #85 ever pushed — the only
+                    # success line was a debug line, invisible at the
+                    # workflow's INFO level. One line per push is the
+                    # audit trail the close job's lifeline needs.
+                    logger.info("Pushed engine snapshot to terminal (spot %s)", spot)
                 else:
                     logger.warning("Terminal push failed: %s", err)
             except Exception as exc:  # never break the live loop for the terminal
@@ -702,6 +790,7 @@ def start_system():
             bar_ticks.clear()
             bar_start_time = time.time()
             early_triggered_this_bar = False
+            session_tracker.note_bar_completed()
             leg_tracker.flush_bar(fast_bar)
             # Wide-chain poll (step 7): cached at 5 min, so this call
             # is a no-op on most bars.
@@ -894,6 +983,7 @@ def start_system():
                         message.get("last_traded_qty", 1))
                 return
             latest_ltp = ltp
+            session_tracker.note_spot_tick()
             qty = int(message.get("last_traded_qty", 1))
             bid = float(message.get("bid", ltp))
             ask = float(message.get("ask", ltp))
@@ -967,11 +1057,38 @@ def start_system():
             spot and CVD. This card is the record of the day that survives
             even if the terminal restarts. It never raises: a failed card
             must not block shutdown.
+
+            Run #86 (7 Dec 2026) is the opposite failure: the card was
+            sent on startup values — the previous close rendered as
+            "NIFTY Close" (+0.00) with session CVD 0. So this card is
+            skipped outright when the session saw no live data, and its
+            close comes from Fyers history (last completed 5-minute
+            bar) when that is available, not from the startup value.
             """
+            # No live session, no playbook: a card built on startup
+            # values is worse than no card (see the docstring above).
+            if not session_tracker.saw_live_data:
+                logger.warning("No live session data; skipping Post-Market Playbook")
+                return
             try:
-                if bars_5m_history:
-                    today_high = max(b.high for b in bars_5m_history)
-                    today_low = min(b.low for b in bars_5m_history)
+                # Refresh the day from Fyers history: the last completed
+                # 5-minute bar is the closest thing to the real close,
+                # and it stays honest even if the socket died
+                # mid-session. Falls back to the in-memory bars, then
+                # to the last live tick — never to the previous close.
+                fresh_bars = fetch_5m_history(fyers)
+                day_bars = fresh_bars or bars_5m_history
+                close, close_source = choose_eod_close(
+                    latest_ltp=latest_ltp, pdc=pdc,
+                    live_tick_seen=session_tracker.saw_live_data,
+                    history_bars=day_bars)
+                if close is None:
+                    logger.warning("No live session data; skipping Post-Market Playbook")
+                    return
+                logger.info("Playbook close %.2f from %s", close, close_source)
+                if day_bars:
+                    today_high = max(b.high for b in day_bars)
+                    today_low = min(b.low for b in day_bars)
                 else:
                     today_high, today_low = pdh, pdl
                 gex = None
@@ -979,8 +1096,8 @@ def start_system():
                     gex = get_gex_snapshot(latest_ltp)
                 except Exception as exc:
                     logger.warning("Playbook GEX read failed: %s", exc)
-                change = latest_ltp - pdc
-                bias = "Bullish" if latest_ltp >= pdc else "Bearish"
+                change = close - pdc
+                bias = "Bullish" if close >= pdc else "Bearish"
                 if gex is not None:
                     walls = f"{gex.call_wall:,.0f} / {gex.put_wall:,.0f}"
                     pain = f"{gex.max_pain:,.0f} / {gex.pcr:.2f}"
@@ -1015,7 +1132,7 @@ def start_system():
                 vwap_row = (" / ".join(vwap_parts) if vwap_parts
                             else "n/a — no option history")
                 playbook_rows = [
-                    ("NIFTY Close", f"{latest_ltp:,.2f} ({change:+,.2f} vs prev close)"),
+                    ("NIFTY Close", f"{close:,.2f} ({change:+,.2f} vs prev close)"),
                     ("Day range", f"{today_low:,.2f} - {today_high:,.2f}"),
                     ("Call wall / Put wall", walls),
                     ("Max pain / PCR", pain),
@@ -1024,7 +1141,7 @@ def start_system():
                     ("Next week walls", wide_walls),
                     ("ATM premium VWAP", vwap_row),
                     ("Tomorrow PDH / PDL", f"{today_high:,.2f} / {today_low:,.2f}"),
-                    ("Tomorrow PDC / Bias", f"{latest_ltp:,.2f} / {bias}"),
+                    ("Tomorrow PDC / Bias", f"{close:,.2f} / {bias}"),
                     ("Next expiry", expiry.strftime("%a %d %b %Y")),
                 ]
                 if fii_dii is not None:
@@ -1054,19 +1171,41 @@ def start_system():
             sq_hour, sq_min = _parse_hhmm(config.square_off_time)
             cl_hour, cl_min = _parse_hhmm(config.market_close_time)
             squared_off = False
+            no_live_logged = False
             while not shutdown_event.is_set():
                 now_ist = get_ist_now()
                 if not squared_off and (now_ist.hour, now_ist.minute) >= (sq_hour, sq_min):
                     squared_off = True
-                    actions = monitor.square_off_all()
-                    if actions:
-                        rows = [("Status", "All open positions closed at market")]
-                        rows += [("Closed", a) for a in actions]
+                    if not session_tracker.saw_live_data:
+                        # Run #86: started after the close, never saw a
+                        # tick. A square-off card from a process that
+                        # never traded is noise, not information.
+                        if not no_live_logged:
+                            logger.warning("No live session data; skipping "
+                                           "end-of-day square-off card")
+                            no_live_logged = True
                     else:
-                        rows = [("Positions", "No open positions to square off")]
-                    tg.send_card("End-of-Day Square-Off", rows, footer_extra=mode_label)
-                    logger.info("End-of-day square-off done: %s", actions)
+                        actions = monitor.square_off_all()
+                        if actions:
+                            rows = [("Status", "All open positions closed at market")]
+                            rows += [("Closed", a) for a in actions]
+                        else:
+                            rows = [("Positions", "No open positions to square off")]
+                        tg.send_card("End-of-Day Square-Off", rows, footer_extra=mode_label)
+                        logger.info("End-of-day square-off done: %s", actions)
                 if (now_ist.hour, now_ist.minute) >= (cl_hour, cl_min):
+                    if not session_tracker.saw_live_data:
+                        # Run #86: the watcher is purely wall-clock
+                        # driven, so a process that started after the
+                        # close would send Session Closed + Playbook on
+                        # startup values (spot = previous close, CVD
+                        # 0). Skip both cards and shut down quietly.
+                        logger.warning("No live session data; skipping end-of-day cards")
+                        try:
+                            _close_fyers_socket(ws_holder["ws"])
+                        finally:
+                            shutdown_event.set()
+                        break
                     tg.send_card(
                         "Session Closed",
                         [
@@ -1105,6 +1244,22 @@ def start_system():
             _close_fyers_socket(ws_holder["ws"])
 
         threading.Thread(target=market_close_watcher, daemon=True).start()
+
+        # Periodic terminal snapshots: the close job reads the engine's
+        # open positions from the terminal, and the engine used to push
+        # only at startup and on completed bars — run #85 pushed
+        # nothing usable in 6 hours, so the 15:13 close job found no
+        # snapshot at all. A timer push every few minutes keeps a fresh
+        # snapshot on the terminal even when the socket is quiet; a
+        # process killed by the 6-hour cap cannot push at shutdown, so
+        # the snapshot must already be there.
+        threading.Thread(
+            target=run_periodic_snapshot_push,
+            args=(shutdown_event,
+                  lambda: _push_to_terminal(latest_ltp),
+                  config.terminal_push_seconds),
+            daemon=True,
+        ).start()
 
         logger.info("[Streaming] Connecting to live Fyers WebSocket feed...")
         full_token = f"{fyers_client_id}:{token}"
