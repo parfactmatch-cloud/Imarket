@@ -81,7 +81,8 @@ def bars_to_chart_bars(bars, trading_date) -> list:
 
 def build_engine_payload(*, spot, pdh, pdl, pdc, week_poc,
                          gex_snapshot, expiry, bars,
-                         trading_date, positions=None, fii_dii=None) -> dict:
+                         trading_date, positions=None, fii_dii=None,
+                         bull_score=None, cvd=None) -> dict:
     """Assemble the /api/engine payload. ``None`` values are omitted.
 
     ``positions`` is a list of serialised PositionState dicts (or
@@ -89,6 +90,11 @@ def build_engine_payload(*, spot, pdh, pdl, pdc, week_poc,
     how the close job tells "already closed" from "field missing".
     ``fii_dii`` is the previous-day FII/DII dict from fii_dii.py (or
     None to leave the field out); it is display-only data.
+    ``bull_score`` is the morning Bull Score dict from bull_score.py
+    (or None); only a scored result is carried — an unknown score
+    leaves the field out, never a 0 or 50. ``cvd`` is the rolling-CVD
+    summary dict from rolling_cvd.py (or None); its session value is
+    the live running CVD, its rolling value the last-12-bar sum.
     """
     payload = {
         "spot": round(float(spot), 2),
@@ -115,6 +121,25 @@ def build_engine_payload(*, spot, pdh, pdl, pdc, week_poc,
         if fii_dii.get("source"):
             fii_dii_record["source"] = str(fii_dii["source"])
         payload["fiiDii"] = fii_dii_record
+    if bull_score is not None and bull_score.get("score") is not None:
+        # Morning score only; unknown leaves the field out entirely.
+        payload["bullScore"] = {
+            "score": int(bull_score["score"]),
+            "label": str(bull_score.get("label", "")),
+            "componentsUsed": int(bull_score.get("components_used", 0)),
+        }
+    if cvd is not None:
+        cvd_record = {}
+        try:
+            if cvd.get("session_cvd") is not None:
+                cvd_record["sessionCvd"] = int(cvd["session_cvd"])
+            if cvd.get("rolling_60m") is not None:
+                cvd_record["rolling60m"] = int(cvd["rolling_60m"])
+                cvd_record["barsUsed"] = int(cvd.get("bars_used", 0))
+        except (TypeError, ValueError):
+            cvd_record = {}
+        if cvd_record:
+            payload["cvd"] = cvd_record
     if gex_snapshot is not None:
         payload["callWall"] = float(gex_snapshot.call_wall)
         payload["putWall"] = float(gex_snapshot.put_wall)
