@@ -153,6 +153,30 @@ def build_engine_payload(*, spot, pdh, pdl, pdc, week_poc,
     return {k: v for k, v in payload.items() if v is not None}
 
 
+def run_periodic_snapshot_push(shutdown_event, push_fn, interval_seconds):
+    """Push a terminal snapshot every ``interval_seconds`` until shutdown.
+
+    The close job reads the engine's open positions from the terminal,
+    and the engine used to push only at startup and on completed bars:
+    on 7 Dec 2026 run #85 pushed nothing usable in 6 hours, so the
+    15:13 close job found no snapshot at all. A timer push keeps a
+    fresh snapshot on the terminal even when the socket is quiet; a
+    process killed by the 6-hour Actions cap cannot push at shutdown,
+    so the snapshot must already be there when the close job reads it.
+
+    ``push_fn`` takes no arguments (it closes over the current spot).
+    Never raises: a failed push is logged and the next interval is
+    tried anyway.
+    """
+    while not shutdown_event.is_set():
+        if shutdown_event.wait(interval_seconds):
+            break
+        try:
+            push_fn()
+        except Exception as exc:  # never kill the session for the terminal
+            logger.warning("Periodic terminal push failed: %s", exc)
+
+
 def push_engine_snapshot(url: str, token: Optional[str], payload: dict,
                          timeout: int = ENGINE_PUSH_TIMEOUT_SECONDS):
     """POST ``payload`` to ``<url>/api/engine``.

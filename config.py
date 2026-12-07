@@ -85,10 +85,19 @@ class JevConfig:
     expiry_override: str = ""
     log_level: str = "INFO"
     # Jev Terminal live feed (optional): the engine POSTs its Fyers
-    # snapshot to the terminal once per 5-minute bar. Empty URL disables
-    # it. The token must match the terminal's JEV_TERMINAL_TOKEN env var.
+    # snapshot to the terminal once per 5-minute bar and once every
+    # ``terminal_push_seconds`` on a timer. Empty URL disables it. The
+    # token must match the terminal's JEV_TERMINAL_TOKEN env var.
     terminal_url: str = ""
     terminal_token: str = ""
+    # How often the engine pushes a snapshot to the terminal on a
+    # timer, in seconds (default 5 min). The timer push is what keeps
+    # a snapshot on the terminal when the socket is quiet: on 7 Dec
+    # 2026 run #85 pushed nothing usable in 6 hours (pushes only
+    # happened on completed bars), so the 15:13 close job found no
+    # snapshot at all. A killed process cannot push at shutdown, so
+    # the snapshot must already be there.
+    terminal_push_seconds: int = 300
     # Bid/ask-spread entry filter (steps 1 and 5, 25 Nov 2026): a trade
     # is skipped when the option leg's spread is wider than this, in
     # rupees. A leg with no bid/ask on the feed never blocks on spread
@@ -114,6 +123,7 @@ class JevConfig:
             log_level=os.environ.get("LOG_LEVEL", "INFO").strip(),
             terminal_url=os.environ.get("JEV_TERMINAL_URL", "").strip(),
             terminal_token=os.environ.get("JEV_TERMINAL_TOKEN", "").strip(),
+            terminal_push_seconds=_env_int("TERMINAL_PUSH_SECONDS", 300),
             max_option_spread_rs=_env_float("MAX_OPTION_SPREAD_RS", 1.0),
             gex_poll_seconds=_env_int("GEX_POLL_SECONDS", 60),
         )
