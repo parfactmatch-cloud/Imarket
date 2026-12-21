@@ -1,0 +1,50 @@
+name: Jev Close Backstop
+
+# Independent afternoon close run. The close-engine job inside the main
+# workflow depends on the session job, and on 21 Dec 2026 it was skipped
+# when the session job was cancelled at GitHub's 6-hour cap, so there was
+# no square-off or playbook that day. This separate schedule runs the
+# same idempotent close script on its own, after the engine's own close
+# sequence would have finished: if positions are already closed it finds
+# none open in the terminal snapshot and exits quietly.
+
+on:
+  schedule:
+    # 10:05 UTC = 15:35 IST (Monday to Friday), after the 15:31 close
+    - cron: '5 10 * * 1-5'
+  workflow_dispatch:
+
+jobs:
+  close-backstop:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+          cache: 'pip'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run Jev Close Job
+        env:
+          FYERS_APP_ID: ${{ secrets.FYERS_APP_ID }}
+          FYERS_SECRET_KEY: ${{ secrets.FYERS_SECRET_KEY }}
+          FYERS_ID: ${{ secrets.FYERS_ID }}
+          FYERS_PIN: ${{ secrets.FYERS_PIN }}
+          FYERS_TOTP_KEY: ${{ secrets.FYERS_TOTP_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PAPER_MODE: "True"
+          JEV_TERMINAL_URL: ${{ secrets.JEV_TERMINAL_URL }}
+          JEV_TERMINAL_TOKEN: ${{ secrets.JEV_TERMINAL_TOKEN }}
+        run: |
+          python close_jev_session.py
