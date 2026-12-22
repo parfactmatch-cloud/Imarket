@@ -12,6 +12,11 @@ on:
   schedule:
     # 10:05 UTC = 15:35 IST (Monday to Friday), after the 15:31 close
     - cron: '5 10 * * 1-5'
+    # 10:20 UTC = 15:50 IST — second slot in case GitHub drops or delays
+    # the first schedule (it never fired on its first live day,
+    # 22 Dec 2026). The close script is idempotent, so if both slots
+    # fire, the second run finds no open positions and exits quietly.
+    - cron: '20 10 * * 1-5'
   workflow_dispatch:
 
 jobs:
